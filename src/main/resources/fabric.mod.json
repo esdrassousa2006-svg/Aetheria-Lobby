@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "aetheria_lobby",
+  "version": "${version}",
+  "name": "Aetheria Lobby Navigation (Alpha)",
+  "description": "Navegação segura e persistente entre lobby Void e RPG. Auto-entrada desativada até integração validada com DirectAuth.",
+  "environment": "server",
+  "entrypoints": {"main": ["br.com.aetheria.lobby.AetheriaLobbyMod"]},
+  "depends": {"fabricloader": ">=0.16.0", "minecraft": "~1.21.1", "java": ">=21", "fabric-api": "*"}
+}
