@@ -66,6 +66,10 @@ public final class AetheriaLobbyMod implements ModInitializer {
                     boolean ok = joined.teleport(world, lobby.x(), lobby.y(), lobby.z(),
                             Set.of(), lobby.yaw(), lobby.pitch());
                     if (ok) {
+                        // O DirectAuth pode ter fixado o jogador no spawn antigo antes deste teleporte.
+                        // Remove apenas a ancora de movimento; NAO autentica nem libera comandos.
+                        // No proximo tick o DirectAuth recriara a ancora na posicao atual do lobby.
+                        resetDirectAuthAnchor(joined);
                         LOG.info("Jogador {} direcionado ao lobby na conexao (antes do /register ou /login).",
                                 joined.getName().getString());
                     } else {
@@ -77,6 +81,26 @@ public final class AetheriaLobbyMod implements ModInitializer {
             });
         });
         LOG.info("Aetheria Lobby: teleporte automatico na entrada ativado; autenticacao continua a cargo do DirectAuth.");
+    }
+
+    /**
+     * Integracao opcional com DirectAuth 1.3.2.
+     * Esse mod expoe removeAnchor(ServerPlayerEntity), que apenas limpa a
+     * posicao usada pelo bloqueio de movimento enquanto o jogador nao autentica.
+     * Usamos reflexao para nao tornar o DirectAuth uma dependencia obrigatoria.
+     */
+    private static void resetDirectAuthAnchor(ServerPlayerEntity player) {
+        try {
+            Class<?> restrictions = Class.forName("com.marcp.directauth.events.PlayerRestrictionHandler");
+            restrictions.getMethod("removeAnchor", ServerPlayerEntity.class).invoke(null, player);
+            LOG.info("Ancora do DirectAuth limpa para {}; sera recriada no lobby.",
+                    player.getName().getString());
+        } catch (ClassNotFoundException e) {
+            LOG.debug("DirectAuth nao instalado; nenhuma ancora a limpar.");
+        } catch (ReflectiveOperationException | LinkageError e) {
+            LOG.warn("Nao foi possivel limpar a ancora do DirectAuth para {}.",
+                    player.getName().getString(), e);
+        }
     }
 
     private void registerCommands(CommandDispatcher<ServerCommandSource> dispatcher,
