@@ -7,6 +7,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.minecraft.command.CommandRegistryAccess;
 import net.minecraft.registry.RegistryKey;
 import net.minecraft.registry.RegistryKeys;
@@ -26,6 +27,10 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Set;
+import java.util.Map;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.lang.reflect.Method;
 import java.util.UUID;
 
 import static net.minecraft.server.command.CommandManager.literal;
@@ -36,17 +41,34 @@ public final class AetheriaLobbyMod implements ModInitializer {
     private static final String LOBBY_ID = "aetheria:lobby";
     private static final String RPG_ID = "minecraft:overworld";
 
+    // Acompanhamento temporario de jogadores ate o DirectAuth autenticar.
+    // O Map so e acessado na thread principal do servidor.
+    private static final Map<UUID, PendingAuth> AUTH_PENDING = new HashMap<>();
+    private static final int POST_AUTH_DELAY_TICKS = 60; // 3 segundos apos detectar autenticacao
+
+    private static final class PendingAuth {
+        int ticks;
+        int authDetectedTick = -1;
+    }
+    private static Method authGetManager;
+    private static Method authIsAuthenticated;
+    private static boolean authReflectionFailed;
+
     private record Position(String world, double x, double y, double z, float yaw, float pitch) { }
 
     @Override
     public void onInitialize() {
         CommandRegistrationCallback.EVENT.register(this::registerCommands);
+        ServerTickEvents.END_SERVER_TICK.register(AetheriaLobbyMod::checkCompletedAuthentication);
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
+            server.execute(() -> AUTH_PENDING.remove(handler.player.getUuid())));
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             // Agendar na thread do servidor, depois que a conexao estiver pronta.
             // Nao chamar /lobby: esse comando salvaria o spawn de autenticacao
             // como se fosse a ultima posicao valida do jogador no RPG.
             server.execute(() -> {
                 ServerPlayerEntity joined = handler.player;
+                AUTH_PENDING.put(joined.getUuid(), new PendingAuth());
                 // Evita teleportar uma conexao antiga depois de uma reconexao rapida.
                 if (server.getPlayerManager().getPlayer(joined.getUuid()) != joined) return;
                 Position lobby = readPosition(server, "points/lobby.json");
@@ -100,6 +122,93 @@ public final class AetheriaLobbyMod implements ModInitializer {
         } catch (ReflectiveOperationException | LinkageError e) {
             LOG.warn("Nao foi possivel limpar a ancora do DirectAuth para {}.",
                     player.getName().getString(), e);
+        }
+    }
+
+    /**
+     * DirectAuth pode marcar o jogador como autenticado ANTES de completar
+     * restorePosition(), que restaura a posicao antiga do Overworld.
+     * Aguardar 60 ticks apos a transicao evita remover o acompanhamento cedo demais.
+     * O teleporte ocorre apenas uma vez por conexao e nunca salva retorno RPG.
+     */
+    private static void checkCompletedAuthentication(MinecraftServer server) {
+        Iterator<Map.Entry<UUID, PendingAuth>> it = AUTH_PENDING.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<UUID, PendingAuth> entry = it.next();
+            ServerPlayerEntity player = server.getPlayerManager().getPlayer(entry.getKey());
+            PendingAuth state = entry.getValue();
+            state.ticks++;
+            if (player == null || state.ticks > 20 * 300) {
+                it.remove();
+                continue;
+            }
+
+            Boolean authenticated = isDirectAuthAuthenticated(player);
+            if (authenticated == null) {
+                LOG.warn("Pos-autenticacao: nao foi possivel verificar DirectAuth para {}.", player.getName().getString());
+                it.remove();
+                continue;
+            }
+            if (!authenticated) {
+                state.authDetectedTick = -1;
+                continue;
+            }
+            if (state.authDetectedTick == -1) {
+                state.authDetectedTick = state.ticks;
+                LOG.info("Pos-autenticacao: {} autenticado; aguardando {} ticks para DirectAuth restaurar a posicao.",
+                        player.getName().getString(), POST_AUTH_DELAY_TICKS);
+            }
+            if (state.ticks - state.authDetectedTick < POST_AUTH_DELAY_TICKS) continue;
+
+            Position lobby = readPosition(server, "points/lobby.json");
+            if (lobby == null || !LOBBY_ID.equals(lobby.world())) {
+                LOG.warn("Pos-autenticacao: ponto do lobby ausente ou invalido para {}.", player.getName().getString());
+                it.remove();
+                continue;
+            }
+            if (!LOBBY_ID.equals(from(player).world())) {
+                Identifier id = Identifier.tryParse(lobby.world());
+                ServerWorld world = id == null ? null : server.getWorld(RegistryKey.of(RegistryKeys.WORLD, id));
+                if (world == null) {
+                    LOG.error("Pos-autenticacao: dimensao {} indisponivel.", LOBBY_ID);
+                    it.remove();
+                    continue;
+                }
+                try {
+                    boolean moved = player.teleport(world, lobby.x(), lobby.y(), lobby.z(),
+                            Set.of(), lobby.yaw(), lobby.pitch());
+                    if (!moved) {
+                        LOG.warn("Pos-autenticacao: teleporte rejeitado para {}.", player.getName().getString());
+                    } else {
+                        LOG.info("Pos-autenticacao: {} enviado ao lobby depois da restauracao do DirectAuth.",
+                                player.getName().getString());
+                    }
+                } catch (Exception ex) {
+                    LOG.error("Pos-autenticacao: erro ao teleportar {}.", player.getName().getString(), ex);
+                }
+            } else {
+                LOG.info("Pos-autenticacao: {} permaneceu no lobby.", player.getName().getString());
+            }
+            it.remove();
+        }
+    }
+
+    private static Boolean isDirectAuthAuthenticated(ServerPlayerEntity player) {
+        try {
+            if (authReflectionFailed) return null;
+            if (authGetManager == null || authIsAuthenticated == null) {
+                Class<?> main = Class.forName("com.marcp.directauth.DirectAuth");
+                Class<?> loginManager = Class.forName("com.marcp.directauth.auth.LoginManager");
+                authGetManager = main.getMethod("getLoginManager");
+                authIsAuthenticated = loginManager.getMethod("isAuthenticated", ServerPlayerEntity.class);
+            }
+            Object manager = authGetManager.invoke(null);
+            if (manager == null) return false;
+            return (Boolean) authIsAuthenticated.invoke(manager, player);
+        } catch (ReflectiveOperationException | LinkageError | ClassCastException ex) {
+            authReflectionFailed = true;
+            LOG.error("Integracao DirectAuth indisponivel: verificacao de autenticacao falhou.", ex);
+            return null;
         }
     }
 
